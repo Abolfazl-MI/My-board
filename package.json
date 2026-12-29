@@ -1,0 +1,24 @@
+{
+  "name": "myboard",
+  "productName": "MyBoard",
+  "version": "1.0.0",
+  "description": "Personal intelligent board for Jira, GitLab, Telegram and Rubika",
+  "main": "src/main/main.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "build:rubika": "node scripts/build-rubika.mjs",
+    "smoke": "MYBOARD_SMOKE=1 electron .",
+    "package:mac": "bash scripts/package-mac.sh"
+  },
+  "dependencies": {
+    "openai": "^7.82.1",
+    "telegram": "^2.26.22"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "esbuild": "^0.28.2",
+    "rubika": "^1.2.9"
+  }
+}
