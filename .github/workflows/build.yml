@@ -1,0 +1,80 @@
+name: Build desktop apps
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win32
+            archive: zip
+          - os: ubuntu-latest
+            platform: linux
+            archive: tar.gz
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Package app with Electron
+        shell: bash
+        run: |
+          npx --yes @electron/packager@18 . MyBoard \
+            --platform=${{ matrix.platform }} \
+            --arch=x64 \
+            --out=out \
+            --overwrite \
+            --prune=true \
+            --ignore="^/(dist|out|\.prod-deps|\.github|scripts)(/|$)" \
+            --ignore="^/(pnpm-lock\.yaml|pnpm-workspace\.yaml)$"
+
+      - name: Archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path out/MyBoard-win32-x64 -DestinationPath out/MyBoard-win32-x64.zip -Force
+
+      - name: Archive (Linux)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          tar -czf out/MyBoard-linux-x64.tar.gz -C out MyBoard-linux-x64
+
+      - name: Upload artifact (Windows)
+        if: matrix.archive == 'zip'
+        uses: actions/upload-artifact@v4
+        with:
+          name: myboard-windows-x64
+          path: out/MyBoard-win32-x64.zip
+          if-no-files-found: error
+
+      - name: Upload artifact (Linux)
+        if: matrix.archive == 'tar.gz'
+        uses: actions/upload-artifact@v4
+        with:
+          name: myboard-linux-x64
+          path: out/MyBoard-linux-x64.tar.gz
+          if-no-files-found: error

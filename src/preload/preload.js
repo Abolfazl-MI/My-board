@@ -17,11 +17,13 @@ contextBridge.exposeInMainWorld('myboard', {
 
   syncJira: () => invoke('jira:sync'),
   syncGitlab: () => invoke('gitlab:sync'),
+  syncGithub: () => invoke('github:sync'),
   jiraTransitions: (key) => invoke('jira:transitions', key),
   jiraTransition: (key, transitionId) => invoke('jira:transition', { key, transitionId }),
   jiraDetail: (key) => invoke('jira:detail', key),
   jiraComment: (key, body) => invoke('jira:comment', { key, body }),
   jiraCreate: (payload) => invoke('jira:create', payload),
+  jiraCreateMeta: (projectKey) => invoke('jira:createMeta', { projectKey }),
 
   telegramLogin: (phone) => invoke('telegram:login', phone),
   telegramCode: (code) => invoke('telegram:code', code),
@@ -56,6 +58,7 @@ contextBridge.exposeInMainWorld('myboard', {
 
   onState: (cb) => subscribe('state:update', cb),
   onAssistantDelta: (cb) => subscribe('assistant:delta', cb),
+  onAssistantTool: (cb) => subscribe('assistant:tool', cb),
   onAssistantDone: (cb) => subscribe('assistant:done', cb),
   onNavigate: (cb) => subscribe('app:navigate', cb),
   onSound: (cb) => subscribe('notify:sound', cb),
