@@ -16,6 +16,9 @@ const DEFAULT_SETTINGS = {
   gitlab: {
     baseUrl: '',
   },
+  github: {
+    baseUrl: 'https://api.github.com', // GitHub Enterprise Server: https://github.example.com (REST is at /api/v3)
+  },
   telegram: {
     apiId: '',
     apiHash: '',
@@ -42,7 +45,7 @@ const DEFAULT_SETTINGS = {
 };
 
 // Secret values never touch the renderer and are encrypted at rest with the OS keychain.
-const SECRET_KEYS = ['jira.token', 'gitlab.token', 'llm.apiKey', 'telegram.session', 'rubika.session'];
+const SECRET_KEYS = ['jira.token', 'gitlab.token', 'github.token', 'llm.apiKey', 'telegram.session', 'rubika.session'];
 
 const DEFAULT_DATA = () => ({
   cache: {},

@@ -229,7 +229,32 @@ function catClass(c) {
   return 'new';
 }
 
+const FORGES = [
+  { id: 'gitlab', label: 'GitLab', noun: 'MR', sep: '!', icon: 'merge' },
+  { id: 'github', label: 'GitHub', noun: 'PR', sep: '#', icon: 'git' },
+];
+const forgeMeta = (id) => FORGES.find((f) => f.id === id) || { id, label: id, noun: 'MR', sep: '!', icon: 'merge' };
 const isOpenMr = (m) => (m.state || 'opened') === 'opened';
+const requestRef = (m) => `${m.projectPath}${forgeMeta(m.provider).sep}${m.iid}`;
+// All review requests (GitLab MRs + GitHub PRs) in one normalized, provider-tagged list.
+function allRequests() {
+  const out = [];
+  for (const f of FORGES) {
+    const svc = S.services[f.id];
+    if (!svc) continue;
+    for (const m of svc.items || []) out.push({ ...m, provider: f.id });
+  }
+  return out;
+}
+function configuredForges() {
+  return FORGES.filter((f) => S.services[f.id]?.configured);
+}
+function actIcon(source) {
+  if (source === 'jira') return 'bolt';
+  const forge = FORGES.find((f) => f.id === source);
+  if (forge) return forge.icon;
+  return 'message';
+}
 const isActiveTask = (t) => t.status === 'open' || t.status === 'doing';
 const isPinned = (key) => (S?.pinnedJira || []).includes(key);
 
@@ -279,6 +304,7 @@ let S = null;
 let view = 'overview';
 const ui = {
   mrTab: 'all',
+  mrProvider: 'all',
   mrSearch: '',
   boardSearch: '',
   inboxFilter: 'open',
@@ -288,6 +314,7 @@ const ui = {
   assistantError: null,
   lastLoginSig: '',
   drawerKey: null,
+  createModal: null,
   appInfo: null,
   tgChats: null, // list of Telegram dialogs (null = not loaded yet)
   tgChatsAt: 0,
@@ -319,11 +346,13 @@ function connState(name) {
     if (sv.jira.lastError) return { cls: 'err', label: 'Jira · error' };
     return { cls: 'ok', label: 'Jira' };
   }
-  if (name === 'gitlab') {
-    if (!sv.gitlab.configured) return { cls: 'off', label: 'GitLab · off' };
-    if (sv.gitlab.busy) return { cls: 'busy', label: 'GitLab · syncing' };
-    if (sv.gitlab.lastError) return { cls: 'err', label: 'GitLab · error' };
-    return { cls: 'ok', label: 'GitLab' };
+  const forge = FORGES.find((f) => f.id === name);
+  if (forge) {
+    const svc = sv[name];
+    if (!svc?.configured) return { cls: 'off', label: `${forge.label} · off` };
+    if (svc.busy) return { cls: 'busy', label: `${forge.label} · syncing` };
+    if (svc.lastError) return { cls: 'err', label: `${forge.label} · error` };
+    return { cls: 'ok', label: forge.label };
   }
   const svc = sv[name];
   if (!svc) return { cls: 'off', label: name };
@@ -338,7 +367,7 @@ function connState(name) {
 function renderChrome() {
   if (!S) return;
   const sv = S.services;
-  $('#conn-grid').innerHTML = ['jira', 'gitlab', 'telegram', 'rubika']
+  $('#conn-grid').innerHTML = ['jira', ...FORGES.map((f) => f.id), 'telegram', 'rubika']
     .map((n) => {
       const c = connState(n);
       return `<div class="conn" title="${esc(c.label)}"><span class="dot ${c.cls}"></span><span>${esc(c.label)}</span></div>`;
@@ -346,7 +375,7 @@ function renderChrome() {
     .join('');
 
   const openTasks = S.tasks.filter(isActiveTask).length;
-  const reviewCount = (sv.gitlab.mrs || []).filter((m) => isOpenMr(m) && m.roles.includes('review')).length;
+  const reviewCount = allRequests().filter((m) => isOpenMr(m) && m.roles.includes('review')).length;
   const unread = S.activity.filter((a) => !a.read).length;
   const pinnedShown = (S.pinnedJira || []).filter((k) => (sv.jira.issues || []).some((i) => i.key === k)).length;
   const boardCount = openTasks + pinnedShown;
@@ -368,7 +397,9 @@ function renderAlerts() {
   const sv = S.services;
   const alerts = [];
   if (sv.jira.configured && sv.jira.lastError) alerts.push(`Jira: ${sv.jira.lastError}`);
-  if (sv.gitlab.configured && sv.gitlab.lastError) alerts.push(`GitLab: ${sv.gitlab.lastError}`);
+  for (const f of FORGES) {
+    if (sv[f.id]?.configured && sv[f.id].lastError) alerts.push(`${f.label}: ${sv[f.id].lastError}`);
+  }
   if (sv.telegram.status === 'error') alerts.push(`Telegram: ${sv.telegram.lastError || 'connection error'}`);
   if (sv.rubika.status === 'error') alerts.push(`Rubika: ${sv.rubika.lastError || 'connection error'}`);
   $('#alerts').innerHTML = alerts
@@ -386,11 +417,12 @@ const SUGGESTIONS = [
   'Summarize my sprint status',
   'Which MRs need my attention?',
   'What am I waiting on from others?',
+  'Create a Jira issue for my most urgent task',
   'Draft a short status update for my manager',
 ];
 
 function activityRow(a, compact = false) {
-  const icoName = a.source === 'jira' ? 'bolt' : a.source === 'gitlab' ? 'merge' : 'message';
+  const icoName = actIcon(a.source);
   return `<div class="feed-item">
     <div class="act-ico ${esc(a.source)}">${svg(icoName)}</div>
     <div class="act-body">
@@ -405,7 +437,8 @@ function activityRow(a, compact = false) {
 function viewOverview() {
   const sv = S.services;
   const issues = sv.jira.issues || [];
-  const mrs = sv.gitlab.mrs || [];
+  const mrs = allRequests();
+  const anyForgeConfigured = FORGES.some((f) => sv[f.id]?.configured);
   const openTasks = S.tasks.filter(isActiveTask);
   const highTasks = openTasks.filter((t) => t.priority === 'high');
   const inProg = issues.filter((i) => catClass(i.statusCategory) === 'indeterminate').length;
@@ -413,7 +446,7 @@ function viewOverview() {
   const openMrs = mrs.filter(isOpenMr);
   const reviews = openMrs.filter((m) => m.roles.includes('review'));
   const authored = openMrs.filter((m) => m.roles.includes('authored'));
-  const anyConfigured = sv.jira.configured || sv.gitlab.configured || sv.llm.configured || sv.telegram.status === 'connected' || sv.rubika.status === 'connected';
+  const anyConfigured = sv.jira.configured || anyForgeConfigured || sv.llm.configured || sv.telegram.status === 'connected' || sv.rubika.status === 'connected';
 
   const onboard = !anyConfigured
     ? `<section class="card onboard">
@@ -421,7 +454,7 @@ function viewOverview() {
         <p>Your private command center. Connect your tools once — everything is stored locally on this Mac and configured right here in the app.</p>
         <div class="onboard-steps">
           <div class="onboard-step"><b><span class="dot ${sv.jira.configured ? 'ok' : 'off'}"></span> Jira</b>Self-hosted URL + personal access token, then your sprint JQL.</div>
-          <div class="onboard-step"><b><span class="dot ${sv.gitlab.configured ? 'ok' : 'off'}"></span> GitLab</b>Self-hosted URL + private token to track your MRs.</div>
+          <div class="onboard-step"><b><span class="dot ${anyForgeConfigured ? 'ok' : 'off'}"></span> GitLab &amp; GitHub</b>Connect your code hosts to track merge and pull requests.</div>
           <div class="onboard-step"><b><span class="dot ${sv.telegram.status === 'connected' ? 'ok' : 'off'}"></span> Telegram &amp; Rubika</b>Sign in with your phone and a code — no config files.</div>
           <div class="onboard-step"><b><span class="dot ${sv.llm.configured ? 'ok' : 'off'}"></span> AI model</b>OpenAI-compatible endpoint, key and model name.</div>
         </div>
@@ -435,7 +468,7 @@ function viewOverview() {
     : sv.brain.briefing
     ? `<div class="empty">${spin} Reading your board and writing today's brief…</div>`
     : sv.llm.configured
-    ? `<div class="brief-empty">No brief yet. Hit <b>Generate brief</b> and I'll turn your sprint, MRs and chats into a short plan for today.</div>`
+    ? `<div class="brief-empty">No brief yet. Hit <b>Generate brief</b> and I'll turn your sprint, MRs/PRs and chats into a short plan for today.</div>`
     : `<div class="brief-empty">Connect an AI model in Settings to get an automatic daily brief written from your live board.</div>`;
 
   const priorityOrder = { high: 0, medium: 1, low: 2 };
@@ -464,21 +497,23 @@ function viewOverview() {
 
   const topMrs = [...reviews, ...authored].filter((m) => !(m.roles.includes('review') && m.roles.includes('authored')) || reviews.includes(m));
   const mrSeen = new Set();
-  const mrRowsRaw = [...reviews, ...authored].filter((m) => (mrSeen.has(m.id) ? false : mrSeen.add(m.id))).slice(0, 5);
+  const mrRowsRaw = [...reviews, ...authored]
+    .filter((m) => (mrSeen.has(`${m.provider}:${m.id}`) ? false : mrSeen.add(`${m.provider}:${m.id}`)))
+    .slice(0, 5);
   const mrRows = mrRowsRaw.length
     ? mrRowsRaw
         .map(
           (m) => `<div class="mini-mr" data-open="${esc(m.webUrl)}">
             <span class="dot ${m.pipeline ? (m.pipeline.status === 'success' ? 'ok' : m.pipeline.status === 'failed' ? 'err' : 'warn') : 'off'}"></span>
-            <span class="ref">${esc(m.projectPath.split('/').slice(-1)[0])}!${m.iid}</span>
+            <span class="ref">${esc(m.projectPath.split('/').slice(-1)[0])}${forgeMeta(m.provider).sep}${m.iid}</span>
             <span class="ttl">${m.draft ? '[Draft] ' : ''}${esc(m.title)}</span>
             ${m.roles.includes('review') ? '<span class="chip accent">Review</span>' : ''}
           </div>`
         )
         .join('')
-    : sv.gitlab.configured
-    ? `<div class="empty">No open merge requests authored, assigned to you, or awaiting your review.</div>`
-    : `<div class="empty">Connect GitLab in Settings to see your merge requests here.</div>`;
+    : anyForgeConfigured
+    ? `<div class="empty">No open merge or pull requests authored, assigned to you, or awaiting your review.</div>`
+    : `<div class="empty">Connect GitLab or GitHub in Settings to see your merge and pull requests here.</div>`;
 
   const attentionTasks = [...openTasks]
     .sort((a, b) => priorityOrder[a.priority] - priorityOrder[b.priority] || (a.due || 'z').localeCompare(b.due || 'z'))
@@ -505,7 +540,7 @@ function viewOverview() {
   const recentActs = S.activity.slice(0, 7);
   const activityHtml = recentActs.length
     ? recentActs.map((a) => activityRow(a)).join('')
-    : `<div class="empty">Status changes in Jira, new MRs and extracted tasks will show up here.</div>`;
+    : `<div class="empty">Status changes in Jira, new MRs/PRs and extracted tasks will show up here.</div>`;
 
   const memRows = S.memory.slice(-6).reverse();
   const memoryHtml = `
@@ -517,12 +552,12 @@ function viewOverview() {
       <button class="btn ghost" data-act="mem-add">Add</button>
     </div>`;
 
-  const syncing = sv.jira.busy || sv.gitlab.busy;
+  const syncing = sv.jira.busy || FORGES.some((f) => sv[f.id]?.busy);
   const briefBtn = sv.brain.briefing
     ? `<button class="btn primary" disabled>${spin} Writing brief…</button>`
     : `<button class="btn primary" data-act="refresh-brief">${ic('sparkles')} ${brief ? 'Refresh brief' : 'Generate brief'}</button>`;
 
-  const lastSync = Math.max(sv.jira.syncedAt || 0, sv.gitlab.syncedAt || 0);
+  const lastSync = Math.max(sv.jira.syncedAt || 0, ...FORGES.map((f) => sv[f.id]?.syncedAt || 0));
   const subParts = [fullDate()];
   if (lastSync) subParts.push(`updated ${rel(lastSync)}`);
 
@@ -581,8 +616,8 @@ function viewOverview() {
 
         <section class="card">
           <div class="card-head">
-            <div class="card-title">${ic('merge')} Merge requests needing you</div>
-            <button class="link" data-nav="mrs">All MRs →</button>
+            <div class="card-title">${ic('merge')} Reviews needing you</div>
+            <button class="link" data-nav="mrs">All reviews →</button>
           </div>
           ${mrRows}
         </section>
@@ -695,11 +730,234 @@ function viewBoard() {
       </div>
       <div class="head-actions">
         <div class="search">${svg('search')}<input id="board-search" type="text" placeholder="Filter issues…" value="${esc(ui.boardSearch)}"></div>
+        ${S.services.jira.configured ? `<button class="btn primary" data-act="new-issue">${ic('plus')} New issue</button>` : ''}
         <button class="btn ghost" data-act="sync-jira">${S.services.jira.busy ? spin : ic('refresh')} Sync Jira</button>
       </div>
     </header>
     <div class="board-cols" id="board-cols"></div>
   </div>`;
+}
+
+// ---------- create Jira issue modal ----------
+
+function closeCreateIssueModal() {
+  ui.createModal = null;
+  const root = $('#modal-root');
+  if (root) root.innerHTML = '';
+}
+
+function renderCreateIssueModal() {
+  const root = $('#modal-root');
+  if (!root) return;
+  const st = ui.createModal;
+  if (!st) {
+    root.innerHTML = '';
+    return;
+  }
+  let body = '';
+  if (st.loading) {
+    body = `<div class="empty">${spin} Loading Jira form…</div>`;
+  } else if (st.created) {
+    const c = st.created;
+    body = `<div class="ci-success">
+      <div class="ci-success-ico">${svg('check')}</div>
+      <h3>Issue created</h3>
+      <div class="ci-success-body">
+        <span class="ci-success-key">${esc(c.key)}</span>
+        <span>${esc(c.summary || '')}</span>
+      </div>
+      <div class="modal-actions">
+        ${c.url ? `<button class="btn primary" data-open="${esc(c.url)}">${ic('external')} Open in Jira</button>` : ''}
+        <button class="btn ghost" data-act="ci-another">${ic('plus')} Create another</button>
+        <button class="btn ghost" data-act="close-create-modal">Done</button>
+      </div>
+    </div>`;
+  } else if (!st.meta) {
+    body = `<div class="ci-error">${esc(st.error || 'Could not load Jira create options')}</div>
+      <div class="modal-actions"><button class="btn ghost" data-act="close-create-modal">Close</button></div>`;
+  } else {
+    const m = st.meta;
+    const defaults = m.defaults || {};
+    const projects = Array.isArray(m.projects) ? m.projects : [];
+    const issueTypes = Array.isArray(m.issueTypes) && m.issueTypes.length ? m.issueTypes : [defaults.issueType || 'Task'];
+    const priorities = Array.isArray(m.priorities) ? m.priorities : [];
+    const defaultProject = defaults.projectKey || projects[0]?.key || '';
+    const projectField = projects.length
+      ? `<select id="ci-project" name="projectKey">
+          ${defaultProject && !projects.some((p) => p.key === defaultProject) ? `<option value="${esc(defaultProject)}" selected>${esc(defaultProject)}</option>` : ''}
+          ${projects.map((p) => `<option value="${esc(p.key)}" ${p.key === defaultProject ? 'selected' : ''}>${esc(p.key)} — ${esc(p.name)}</option>`).join('')}
+        </select>`
+      : `<input id="ci-project" name="projectKey" type="text" value="${esc(defaultProject)}" placeholder="e.g. PROJ" required>`;
+    const selectedType = issueTypes.includes(defaults.issueType) ? defaults.issueType : issueTypes[0];
+    body = `
+      <form id="create-issue-form" autocomplete="off">
+        <div class="form-grid ci-grid">
+          <div class="field">
+            <label for="ci-project">Project</label>
+            ${projectField}
+          </div>
+          <div class="field">
+            <label for="ci-issue-type">Issue type</label>
+            <select id="ci-issue-type" name="issueType">
+              ${issueTypes.map((t) => `<option value="${esc(t)}" ${t === selectedType ? 'selected' : ''}>${esc(t)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field full">
+            <label for="ci-summary">Summary</label>
+            <input id="ci-summary" name="summary" type="text" maxlength="250" placeholder="Short, imperative title" required>
+          </div>
+          <div class="field full">
+            <label for="ci-description">Description <span class="muted">(markdown supported)</span></label>
+            <textarea id="ci-description" name="description" rows="5" placeholder="Context, details, acceptance criteria…"></textarea>
+          </div>
+          ${priorities.length ? `<div class="field">
+            <label for="ci-priority">Priority</label>
+            <select id="ci-priority" name="priority">
+              <option value="">Default</option>
+              ${priorities.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}
+            </select>
+          </div>` : ''}
+          <div class="field">
+            <label for="ci-due">Due date</label>
+            <input id="ci-due" name="dueDate" type="date">
+          </div>
+          <div class="field full">
+            <label for="ci-labels">Labels <span class="muted">(comma separated, optional)</span></label>
+            <input id="ci-labels" name="labels" type="text" placeholder="backend, bug">
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn ghost" type="button" data-act="close-create-modal">Cancel</button>
+          <button class="btn primary" type="submit" id="ci-submit">${ic('plus')} Create issue</button>
+        </div>
+      </form>`;
+  }
+  root.innerHTML = `
+    <div class="modal-backdrop" data-act="close-create-modal"></div>
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Create Jira issue">
+      <div class="modal-head">
+        <div class="modal-title">${ic('bolt')} New Jira issue</div>
+        <button class="close" data-act="close-create-modal" title="Close">${svg('x')}</button>
+      </div>
+      <div class="modal-body">${body}</div>
+    </div>`;
+}
+
+async function openCreateIssueModal() {
+  if (!S.services.jira.configured) return toast('Jira is not configured — add URL and token in Settings', 'err');
+  ui.createModal = { loading: true, error: '', meta: null, submitting: false, created: null };
+  renderCreateIssueModal();
+  let meta;
+  try {
+    meta = await api.jiraCreateMeta(S.settings.jira.projectKey || '');
+  } catch (err) {
+    meta = { ok: false, error: err.message || String(err) };
+  }
+  if (!ui.createModal || !ui.createModal.loading) return; // closed while loading
+  if (!meta || !meta.ok) {
+    ui.createModal = { loading: false, error: (meta && meta.error) || 'Could not load Jira create options', meta: null, submitting: false, created: null };
+    renderCreateIssueModal();
+    return;
+  }
+  ui.createModal = { loading: false, error: '', meta, submitting: false, created: null };
+  renderCreateIssueModal();
+  setTimeout(() => $('#ci-summary')?.focus(), 20);
+}
+
+async function refreshCreateMetaForProject(projectKey) {
+  const st = ui.createModal;
+  if (!st || !st.meta) return;
+  const typeSel = $('#ci-issue-type');
+  const prioSel = $('#ci-priority');
+  const prevType = typeSel?.value || '';
+  const prevPrio = prioSel?.value || '';
+  if (typeSel) {
+    typeSel.disabled = true;
+    typeSel.innerHTML = `<option value="${esc(prevType)}">${esc(prevType)} — loading…</option>`;
+  }
+  let meta;
+  try {
+    meta = await api.jiraCreateMeta(projectKey);
+  } catch {
+    meta = null;
+  }
+  if (ui.createModal !== st || !typeSel || !typeSel.isConnected) return;
+  if (!meta || !meta.ok) {
+    if (typeSel) {
+      typeSel.disabled = false;
+      typeSel.innerHTML = `<option value="${esc(prevType)}">${esc(prevType)}</option>`;
+    }
+    return;
+  }
+  const fallbackType = st.meta.defaults?.issueType || 'Task';
+  const types = meta.issueTypes && meta.issueTypes.length ? meta.issueTypes : [fallbackType];
+  if (typeSel) {
+    typeSel.disabled = false;
+    const pick = types.includes(prevType) ? prevType : types.includes(fallbackType) ? fallbackType : types[0];
+    typeSel.innerHTML = types.map((t) => `<option value="${esc(t)}" ${t === pick ? 'selected' : ''}>${esc(t)}</option>`).join('');
+  }
+  if (prioSel && Array.isArray(meta.priorities) && meta.priorities.length) {
+    const pick = meta.priorities.includes(prevPrio) ? prevPrio : '';
+    prioSel.innerHTML = `<option value="">Default</option>${meta.priorities
+      .map((p) => `<option value="${esc(p)}" ${p === pick ? 'selected' : ''}>${esc(p)}</option>`)
+      .join('')}`;
+  }
+}
+
+async function submitCreateIssue(form) {
+  const st = ui.createModal;
+  if (!st || st.submitting) return;
+  const fd = new FormData(form);
+  const payload = {
+    projectKey: String(fd.get('projectKey') || '').trim(),
+    issueType: String(fd.get('issueType') || '').trim(),
+    summary: String(fd.get('summary') || '').trim(),
+    description: String(fd.get('description') || '').trim(),
+  };
+  const priority = String(fd.get('priority') || '').trim();
+  if (priority) payload.priority = priority;
+  const dueDate = String(fd.get('dueDate') || '').trim();
+  if (dueDate) payload.dueDate = dueDate;
+  const labels = String(fd.get('labels') || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (labels.length) payload.labels = labels;
+  if (!payload.summary) {
+    $('#ci-summary')?.focus();
+    return toast('Write a summary first', 'err');
+  }
+  if (!payload.projectKey) {
+    $('#ci-project')?.focus();
+    return toast('Choose a project first', 'err');
+  }
+  const btn = $('#ci-submit');
+  const oldHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `${spin} Creating…`;
+  }
+  form.querySelector('.ci-error')?.remove();
+  st.submitting = true;
+  const r = await api.jiraCreate(payload);
+  st.submitting = false;
+  if (r && r.ok) {
+    toast(`Created ${r.key} in Jira`, 'ok');
+    st.created = { key: r.key, url: r.url, summary: payload.summary, project: payload.projectKey, type: payload.issueType };
+    renderCreateIssueModal();
+  } else {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = oldHtml;
+    }
+    const err = document.createElement('div');
+    err.className = 'ci-error';
+    err.textContent = (r && r.error) || 'Could not create Jira issue';
+    const actions = form.querySelector('.modal-actions');
+    if (actions) form.insertBefore(err, actions);
+    else form.appendChild(err);
+    toast((r && r.error) || 'Could not create Jira issue', 'err');
+  }
 }
 
 async function moveIssueToStatus(key, statusName) {
@@ -793,11 +1051,12 @@ function drawDrawer(state) {
     </aside>`;
 }
 
-// ---------- merge requests ----------
+// ---------- review requests (GitLab MRs + GitHub PRs) ----------
 
 function mrMatches(m) {
   const q = ui.mrSearch.trim().toLowerCase();
-  if (q && !`${m.title} ${m.projectPath} !${m.iid} ${m.sourceBranch} ${m.targetBranch} ${m.author?.name || ''}`.toLowerCase().includes(q)) return false;
+  if (ui.mrProvider !== 'all' && m.provider !== ui.mrProvider) return false;
+  if (q && !`${m.title} ${m.projectPath} ${requestRef(m)} ${m.sourceBranch} ${m.targetBranch} ${m.author?.name || ''} ${forgeMeta(m.provider).label}`.toLowerCase().includes(q)) return false;
   if (ui.mrTab === 'merged') return m.state === 'merged';
   if (ui.mrTab === 'closed') return m.state === 'closed';
   if (!isOpenMr(m)) return false;
@@ -816,6 +1075,8 @@ function mrCard(m) {
     .map((r) => (r === 'review' ? '<span class="chip accent">Review requested</span>' : r === 'authored' ? '<span class="chip blue">Authored</span>' : '<span class="chip">Assigned</span>'))
     .join('');
   const open = isOpenMr(m);
+  const meta = forgeMeta(m.provider);
+  const providerChip = configuredForges().length > 1 ? `<span class="chip muted">${esc(meta.label)}</span>` : '';
   const stateChip =
     m.state === 'merged'
       ? '<span class="chip accent"><span class="dot" style="background:var(--accent);box-shadow:none"></span>Merged</span>'
@@ -826,14 +1087,15 @@ function mrCard(m) {
   return `<div class="mr-card">
     <div class="mr-main">
       <div class="mr-top">
-        <span class="mr-ref">${esc(m.projectPath)}!${m.iid}</span>
+        <span class="mr-ref">${esc(requestRef(m))}</span>
+        ${providerChip}
         ${stateChip}
         ${m.draft && open ? '<span class="chip muted">Draft</span>' : ''}
         ${roleChips}
         ${m.hasConflicts && open ? '<span class="chip red">Conflicts</span>' : ''}
       </div>
       <div class="mr-title ${m.draft ? 'draft' : ''}">${esc(m.title)}</div>
-      <div class="mr-branches"><code>${esc(m.sourceBranch)}</code> → <code>${esc(m.targetBranch)}</code><span>· by ${esc(m.author?.name || m.author?.username || 'unknown')}</span></div>
+      <div class="mr-branches"><code>${esc(m.sourceBranch || '—')}</code> → <code>${esc(m.targetBranch || '—')}</code><span>· by ${esc(m.author?.name || m.author?.username || 'unknown')}</span></div>
     </div>
     <div class="mr-side">
       ${p && open ? `<span class="chip ${pCls}"><span class="dot ${p.status === 'success' ? 'ok' : p.status === 'failed' ? 'err' : 'warn'}"></span>${esc(p.status)}</span>` : ''}
@@ -846,9 +1108,11 @@ function mrCard(m) {
 }
 
 function renderMrList() {
-  const mrs = S.services.gitlab.mrs || [];
+  const mrs = allRequests();
+  const configured = configuredForges();
   const tabsEl = $('#mr-tabs');
   if (!tabsEl) return;
+  if (ui.mrProvider !== 'all' && !configured.some((f) => f.id === ui.mrProvider)) ui.mrProvider = 'all';
   const openMrs = mrs.filter(isOpenMr);
   const counts = {
     all: openMrs.length,
@@ -867,42 +1131,62 @@ function renderMrList() {
     ['closed', 'Closed'],
   ];
   tabsEl.innerHTML = tabs.map(([id, label]) => `<button class="tab ${ui.mrTab === id ? 'active' : ''}" data-mrtab="${id}">${label}<span class="n">${counts[id]}</span></button>`).join('');
+  const provEl = $('#mr-providers');
+  if (provEl) {
+    provEl.style.display = configured.length > 1 ? '' : 'none';
+    provEl.innerHTML =
+      configured.length > 1
+        ? ['all', ...configured.map((f) => f.id)]
+            .map((id) => `<button class="${ui.mrProvider === id ? 'active' : ''}" data-mrprovider="${id}">${id === 'all' ? 'All sources' : esc(forgeMeta(id).label)}</button>`)
+            .join('')
+        : '';
+  }
   const el = $('#mr-list');
   if (!el) return;
-  const gl = S.services.gitlab;
-  if (!gl.configured) {
-    el.innerHTML = `<div class="card"><div class="empty">GitLab isn't connected yet.<br><button class="btn primary" data-nav="settings" style="margin-top:10px">${ic('settings')} Connect GitLab in Settings</button></div></div>`;
+  if (!configured.length) {
+    el.innerHTML = `<div class="card"><div class="empty">No code host is connected yet — connect GitLab or GitHub in Settings to track merge and pull requests.<br><button class="btn primary" data-nav="settings" style="margin-top:10px">${ic('settings')} Open Settings</button></div></div>`;
     return;
   }
   const list = mrs.filter(mrMatches);
   el.innerHTML = list.length
     ? list.map(mrCard).join('')
-    : `<div class="card"><div class="empty">${mrs.length ? 'No merge requests match this filter.' : 'No merge requests found for you.'}</div></div>`;
+    : `<div class="card"><div class="empty">${mrs.length ? 'No merge or pull requests match this filter.' : 'No merge or pull requests found for you.'}</div></div>`;
 }
 
 function mrsSub() {
-  const gl = S.services.gitlab;
-  const mrs = gl.mrs || [];
+  const mrs = allRequests();
+  const configured = configuredForges();
   const open = mrs.filter(isOpenMr).length;
   const merged = mrs.filter((m) => m.state === 'merged').length;
   const closed = mrs.filter((m) => m.state === 'closed').length;
-  return `${open} open${merged ? ` · ${merged} merged` : ''}${closed ? ` · ${closed} closed` : ''}${gl.syncedAt ? ' · synced ' + rel(gl.syncedAt) : ' · not synced yet'}`;
+  const parts = [];
+  if (configured.length > 1) {
+    parts.push(configured.map((f) => `${f.label}: ${(S.services[f.id]?.items || []).filter(isOpenMr).length} open`).join(' · '));
+  }
+  parts.push(`${open} open${merged ? ` · ${merged} merged` : ''}${closed ? ` · ${closed} closed` : ''}`);
+  const syncedAt = Math.max(0, ...configured.map((f) => S.services[f.id]?.syncedAt || 0));
+  parts.push(syncedAt ? `synced ${rel(syncedAt)}` : 'not synced yet');
+  return parts.join(' · ');
 }
 
 function viewMrs() {
-  const gl = S.services.gitlab;
+  const configured = configuredForges();
+  const busy = configured.some((f) => S.services[f.id]?.busy);
   return `<div class="view">
     <header class="view-head">
       <div>
-        <h1>Merge requests</h1>
-        <p class="sub" id="mrs-sub">${gl.configured ? mrsSub() : 'GitLab is not configured'}</p>
+        <h1>Review requests</h1>
+        <p class="sub" id="mrs-sub">${configured.length ? mrsSub() : 'GitLab and GitHub are not configured'}</p>
       </div>
       <div class="head-actions">
-        <div class="search">${svg('search')}<input id="mr-search" type="text" placeholder="Filter merge requests…" value="${esc(ui.mrSearch)}"></div>
-        <button class="btn ghost" data-act="sync-gitlab">${gl.busy ? spin : ic('refresh')} Sync GitLab</button>
+        <div class="search">${svg('search')}<input id="mr-search" type="text" placeholder="Filter merge &amp; pull requests…" value="${esc(ui.mrSearch)}"></div>
+        <button class="btn ghost" data-act="sync-reviews" ${busy ? 'disabled' : ''}>${busy ? spin : ic('refresh')} Sync reviews</button>
       </div>
     </header>
-    <div class="tabs" id="mr-tabs"></div>
+    <div class="mr-filters">
+      <div class="tabs" id="mr-tabs"></div>
+      <div class="seg" id="mr-providers"></div>
+    </div>
     <div class="mr-list" id="mr-list"></div>
   </div>`;
 }
@@ -1192,11 +1476,38 @@ async function moveJiraToColumn(key, col) {
 
 // ---------- assistant ----------
 
+function issueChipHtml(it) {
+  return `<div class="chat-issue">
+    <span class="chat-issue-key">${esc(it.key)}</span>
+    <div class="chat-issue-body">
+      <div class="chat-issue-title">${esc(it.summary || '')}</div>
+      <div class="chat-issue-meta">${esc(it.type || 'Issue')}${it.project ? ' · ' + esc(it.project) : ''}${it.priority ? ' · ' + esc(it.priority) : ''} · created in Jira</div>
+    </div>
+    ${it.url ? `<button class="btn ghost small" data-open="${esc(it.url)}">${ic('external')} Open</button>` : ''}
+  </div>`;
+}
+
 function chatBubble(m) {
   if (m.role === 'user') {
     return `<div class="msg user"><div class="msg-avatar">You</div><div class="msg-bubble">${esc(m.content)}</div></div>`;
   }
-  return `<div class="msg assistant"><div class="msg-avatar">${svg('sparkles')}</div><div class="msg-bubble">${md(m.content)}</div></div>`;
+  const issues = Array.isArray(m.issues) ? m.issues : [];
+  const issueHtml = issues.length ? `<div class="chat-issues">${issues.map(issueChipHtml).join('')}</div>` : '';
+  return `<div class="msg assistant"><div class="msg-avatar">${svg('sparkles')}</div><div class="msg-bubble">${md(m.content)}${issueHtml}</div></div>`;
+}
+
+function streamingBubbleHtml() {
+  if (!ui.streaming) return '';
+  const toolHtml = ui.streaming.tool ? `<div class="tool-status">${spin}<span>${esc(ui.streaming.tool)}</span></div>` : '';
+  const textHtml = ui.streaming.text ? md(ui.streaming.text) : toolHtml ? '' : '<span class="muted">Thinking…</span>';
+  return `${toolHtml}${textHtml}`;
+}
+
+function renderStreamingBubble() {
+  const bubble = $('#streaming-msg .msg-bubble');
+  if (!bubble || !ui.streaming) return;
+  bubble.innerHTML = streamingBubbleHtml();
+  scrollAssistant();
 }
 
 function scrollAssistant() {
@@ -1215,8 +1526,8 @@ function renderAssistantMessages() {
       <h2>Ask your board anything</h2>
       <p>${
         configured
-          ? 'I can see your live Jira sprint, GitLab merge requests, tasks extracted from Telegram &amp; Rubika, recent activity and everything I remember about your work.'
-          : 'Configure an AI model in Settings first — then I can answer from your live board and chats.'
+          ? 'I can see your live Jira sprint, GitLab merge requests, tasks extracted from Telegram &amp; Rubika, recent activity and everything I remember about your work — and I can create Jira issues for you, checking for duplicates and drafting a proper description first.'
+          : 'Configure an AI model in Settings first — then I can answer from your live board and chats and create Jira issues.'
       }</p>
       <div class="suggest">${SUGGESTIONS.map((s) => `<button data-suggest="${esc(s)}">${esc(s)}</button>`).join('')}</div>
     </div>`;
@@ -1227,7 +1538,7 @@ function renderAssistantMessages() {
     html += chatBubble({ role: 'user', content: ui.streaming.question });
     html += `<div class="msg assistant" id="streaming-msg">
       <div class="msg-avatar">${svg('sparkles')}</div>
-      <div class="msg-bubble streaming">${ui.streaming.text ? md(ui.streaming.text) : '<span class="muted">Thinking…</span>'}</div>
+      <div class="msg-bubble streaming">${streamingBubbleHtml()}</div>
     </div>`;
   }
   if (ui.assistantError) {
@@ -1262,7 +1573,7 @@ async function sendAssistant(preset) {
   if (!text || ui.streaming) return;
   if (!S.services.llm.configured) return toast('Configure an AI model in Settings first', 'err');
   const requestId = `r_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  ui.streaming = { requestId, text: '', question: text };
+  ui.streaming = { requestId, text: '', question: text, tool: null };
   ui.assistantError = null;
   if (input && preset === undefined) {
     input.value = '';
@@ -1283,7 +1594,7 @@ function viewAssistant() {
     <header class="view-head">
       <div>
         <h1>Assistant</h1>
-        <p class="sub">Reads your live sprint, merge requests, chat tasks, activity and memory${S.services.llm.configured ? '' : ' · AI not configured yet'}</p>
+        <p class="sub">Reads your live sprint, merge requests, chat tasks, activity and memory · can create Jira issues${S.services.llm.configured ? '' : ' · AI not configured yet'}</p>
       </div>
       <div class="head-actions">
         <button class="btn ghost" data-act="clear-assistant">${ic('trash')} Clear chat</button>
@@ -1292,7 +1603,7 @@ function viewAssistant() {
     <div class="assistant-wrap card">
       <div id="assistant-messages" class="assistant-messages"></div>
       <div class="composer">
-        <textarea id="assistant-input" rows="1" placeholder="Ask about your work…  (Enter to send, Shift+Enter for a new line)"></textarea>
+        <textarea id="assistant-input" rows="1" placeholder="Ask about your work or ask me to create a Jira issue…  (Enter to send, Shift+Enter for a new line)"></textarea>
         <button class="btn primary" id="assistant-send">${ic('send')} Send</button>
       </div>
     </div>
@@ -1308,12 +1619,13 @@ function viewActivity() {
     ['all', 'All'],
     ['jira', 'Jira'],
     ['gitlab', 'GitLab'],
+    ['github', 'GitHub'],
     ['chats', 'Chats'],
   ];
   const rows = filtered.length
     ? filtered
         .map((a) => {
-          const icoName = a.source === 'jira' ? 'bolt' : a.source === 'gitlab' ? 'merge' : 'message';
+          const icoName = actIcon(a.source);
           return `<div class="act-row ${a.read ? '' : 'unread'}">
             <div class="act-ico ${esc(a.source)}">${svg(icoName)}</div>
             <div class="act-body">
@@ -1326,12 +1638,12 @@ function viewActivity() {
           </div>`;
         })
         .join('')
-    : `<div class="card"><div class="empty">No activity yet. Jira status changes, new review requests and merged MRs will appear here in real time.</div></div>`;
+    : `<div class="card"><div class="empty">No activity yet. Jira status changes, new review requests and merged MRs/PRs will appear here in real time.</div></div>`;
   return `<div class="view">
     <header class="view-head">
       <div>
         <h1>Activity</h1>
-        <p class="sub">Everything that changed on your board — Jira status moves, merge requests, chat extractions.</p>
+        <p class="sub">Everything that changed on your board — Jira status moves, merge/pull requests, chat extractions.</p>
       </div>
       <div class="head-actions">
         <div class="seg">${filters.map(([id, label]) => `<button class="${ui.activityFilter === id ? 'active' : ''}" data-actfilter="${id}">${label}</button>`).join('')}</div>
@@ -1402,6 +1714,7 @@ function renderSettings() {
   const st = S.settings;
   const j = st.jira;
   const g = st.gitlab;
+  const gh = st.github || { baseUrl: '', tokenSet: false };
   const l = st.llm;
   const t = st.telegram;
   const r = st.rubika;
@@ -1427,7 +1740,7 @@ function renderSettings() {
             <div class="field"><label>API base URL</label><input type="url" name="baseUrl" value="${esc(l.baseUrl)}" placeholder="https://api.openai.com/v1"></div>
             <div class="field"><label>Model</label><input type="text" name="model" value="${esc(l.model)}" placeholder="gpt-4o-mini"></div>
             <div class="field full"><label>API key ${savedBadge('llm.apiKey', l.apiKeySet)}</label><input type="password" name="apiKey" value="" placeholder="${esc(keyPh(l.apiKeySet, 'API key'))}"><div class="hint">Not required when the base URL points to localhost (e.g. Ollama).</div></div>
-            <div class="field full"><label>Your names / nicknames in chats</label><input type="text" name="myAliases" value="${esc(st.general.myAliases || '')}" placeholder="Ali, علی, علی جان, ali_dev"><div class="hint">Comma separated. Tasks are only created when a message is about <b>you</b>: a DM to you, a message that mentions one of these names / your usernames / your account names (Telegram, Rubika, Jira, GitLab are added automatically), or something you committed to yourself. Requests aimed at other people are ignored.</div></div>
+            <div class="field full"><label>Your names / nicknames in chats</label><input type="text" name="myAliases" value="${esc(st.general.myAliases || '')}" placeholder="Ali, علی, علی جان, ali_dev"><div class="hint">Comma separated. Tasks are only created when a message is about <b>you</b>: a DM to you, a message that mentions one of these names / your usernames / your account names (Telegram, Rubika, Jira, GitLab, GitHub are added automatically), or something you committed to yourself. Requests aimed at other people are ignored.</div></div>
             <div class="field full"><label class="check-row"><input type="checkbox" name="enabled" ${l.enabled ? 'checked' : ''}> Use AI features (extraction, brief, assistant)</label></div>
           </div>
           <div class="form-actions">
@@ -1489,6 +1802,25 @@ function renderSettings() {
 
       <section class="card set-card">
         <div class="set-head">
+          <div class="set-icon github">${svg('git')}</div>
+          <div><h2>GitHub</h2><p>Pull requests you authored, are assigned to, or are asked to review. Works with github.com and GitHub Enterprise.</p></div>
+        </div>
+        <form data-form="github" autocomplete="off">
+          <div class="form-grid">
+            <div class="field"><label>API base URL</label><input type="url" name="baseUrl" value="${esc(gh.baseUrl || 'https://api.github.com')}" placeholder="https://api.github.com"><div class="hint">Leave as is for github.com. For GitHub Enterprise Server use <code>https://github.example.com</code> (REST is at <code>/api/v3</code>).</div></div>
+            <div class="field"><label>Personal access token ${savedBadge('github.token', gh.tokenSet)}</label><input type="password" name="token" value="" placeholder="${esc(keyPh(gh.tokenSet, 'personal access token'))}"><div class="hint">Classic token: <code>repo</code> scope. Fine-grained token: Pull requests (read), Checks (read), Contents (read), Metadata (read).</div></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" type="submit">Save</button>
+            <button class="btn ghost" type="button" data-act="test" data-target="github">Test connection</button>
+            <button class="btn ghost" type="button" data-act="clear-secret" data-key="github.token">Clear saved token</button>
+            <span class="test-result"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card set-card">
+        <div class="set-head">
           <div class="set-icon telegram">${svg('send')}</div>
           <div><h2>Telegram</h2><p>Signs in as you (not a bot) so it can read your chats. Get API ID &amp; API Hash at <button class="link" data-open="https://my.telegram.org/apps">my.telegram.org/apps</button>.</p></div>
         </div>
@@ -1527,7 +1859,7 @@ function renderSettings() {
         </div>
         <form data-form="general" autocomplete="off">
           <div class="form-grid">
-            <div class="field"><label>Poll Jira &amp; GitLab every (minutes)</label><input type="number" name="pollMinutes" min="1" max="60" value="${esc(gen.pollMinutes)}"></div>
+            <div class="field"><label>Poll Jira, GitLab &amp; GitHub every (minutes)</label><input type="number" name="pollMinutes" min="1" max="60" value="${esc(gen.pollMinutes)}"></div>
             <div class="field" style="justify-content:flex-end;gap:8px">
               <label class="check-row"><input type="checkbox" name="notifications" ${gen.notifications ? 'checked' : ''}> Desktop notifications for status changes, reviews and new tasks</label>
               <label class="check-row"><input type="checkbox" name="notificationsSound" ${gen.notificationsSound !== false ? 'checked' : ''}> Play a sound with notifications</label>
@@ -1540,7 +1872,7 @@ function renderSettings() {
             <button class="btn ghost" type="button" data-act="open-notif-settings">${ic('settings')} Open notification settings</button>
             <span class="test-result" id="notify-test-result"></span>
           </div>
-          <div class="hint small muted" style="margin-top:10px">Desktop notifications fire for Jira status changes, new issues in your sprint, review requests, merged/closed MRs, new tasks from chats and Saved Messages notes. <b>macOS:</b> run the packaged app (<code>npm run package:mac</code> → <code>dist/MyBoard.app</code>) for proper “MyBoard” notifications; under <code>npm start</code> they fall back to Script Notifications. If nothing appears, allow <b>MyBoard</b> (or <b>Script Editor</b>) in System Settings → Notifications.</div>
+          <div class="hint small muted" style="margin-top:10px">Desktop notifications fire for Jira status changes, new issues in your sprint, review requests, merged/closed MRs/PRs, new tasks from chats and Saved Messages notes. <b>macOS:</b> run the packaged app (<code>npm run package:mac</code> → <code>dist/MyBoard.app</code>) for proper “MyBoard” notifications; under <code>npm start</code> they fall back to Script Notifications. If nothing appears, allow <b>MyBoard</b> (or <b>Script Editor</b>) in System Settings → Notifications.</div>
         </form>
       </section>
 
@@ -1584,6 +1916,7 @@ function updateSettingsLive(force = false) {
   const badges = {
     'jira.token': S.settings.jira.tokenSet,
     'gitlab.token': S.settings.gitlab.tokenSet,
+    'github.token': S.settings.github.tokenSet,
     'llm.apiKey': S.settings.llm.apiKeySet,
   };
   for (const [key, on] of Object.entries(badges)) {
@@ -1750,6 +2083,9 @@ async function saveForm(form, { silent = false } = {}) {
   } else if (name === 'gitlab') {
     patch.gitlab = { baseUrl: val('baseUrl') };
     if (val('token')) secrets['gitlab.token'] = val('token');
+  } else if (name === 'github') {
+    patch.github = { baseUrl: val('baseUrl') || 'https://api.github.com' };
+    if (val('token')) secrets['github.token'] = val('token');
   } else if (name === 'telegram') {
     const apiId = val('apiId');
     const apiHash = val('apiHash');
@@ -1806,7 +2142,7 @@ function normRubikaPhone(raw) {
 
 function secretKeyFor(formName, field) {
   if (field === 'apiKey') return 'llm.apiKey';
-  if (field === 'token') return formName === 'jira' ? 'jira.token' : formName === 'gitlab' ? 'gitlab.token' : null;
+  if (field === 'token') return formName === 'jira' ? 'jira.token' : formName === 'gitlab' ? 'gitlab.token' : formName === 'github' ? 'github.token' : null;
   return null;
 }
 
@@ -1816,9 +2152,9 @@ async function handleAction(act, el) {
   const id = el.dataset.id;
   switch (act) {
     case 'sync-all': {
-      const [a, b] = await Promise.all([api.syncJira(), api.syncGitlab()]);
-      const errs = [a, b].filter((r) => r && r.ok === false && r.error);
-      const done = [a, b].filter((r) => r && r.ok).length;
+      const results = await Promise.all([api.syncJira(), api.syncGitlab(), api.syncGithub()]);
+      const errs = results.filter((r) => r && r.ok === false && r.error);
+      const done = results.filter((r) => r && r.ok).length;
       if (errs.length) toast(errs[0].error, 'err');
       else if (done) toast('Synced', 'ok');
       break;
@@ -1833,6 +2169,28 @@ async function handleAction(act, el) {
       const r = await api.syncGitlab();
       if (r.ok) toast('GitLab synced', 'ok');
       else toast(r.error || 'GitLab sync failed', 'err');
+      break;
+    }
+    case 'sync-github': {
+      const r = await api.syncGithub();
+      if (r.ok) toast('GitHub synced', 'ok');
+      else toast(r.error || 'GitHub sync failed', 'err');
+      break;
+    }
+    case 'sync-reviews': {
+      el.disabled = true;
+      const configured = configuredForges();
+      if (!configured.length) {
+        el.disabled = false;
+        toast('Connect GitLab or GitHub first', 'err');
+        break;
+      }
+      const calls = { gitlab: api.syncGitlab, github: api.syncGithub };
+      const results = await Promise.all(configured.map((f) => calls[f.id]()));
+      el.disabled = false;
+      const errs = results.filter((r) => !r.ok);
+      if (errs.length) toast(errs[0].error || 'Sync failed', 'err');
+      else toast(`Synced ${configured.map((f) => f.label).join(' & ')}`, 'ok');
       break;
     }
     case 'refresh-brief': {
@@ -1975,6 +2333,15 @@ async function handleAction(act, el) {
       break;
     case 'drawer-close':
       closeDrawer();
+      break;
+    case 'new-issue':
+      await openCreateIssueModal();
+      break;
+    case 'close-create-modal':
+      closeCreateIssueModal();
+      break;
+    case 'ci-another':
+      await openCreateIssueModal();
       break;
     case 'add-comment': {
       const box = $('#drawer-comment');
@@ -2216,10 +2583,7 @@ function refreshLive() {
     }
     case 'mrs': {
       const sub = $('#mrs-sub');
-      if (sub) {
-        const gl = S.services.gitlab;
-        sub.textContent = gl.configured ? mrsSub() : 'GitLab is not configured';
-      }
+      if (sub) sub.textContent = configuredForges().length ? mrsSub() : 'GitLab and GitHub are not configured';
       renderMrList();
       break;
     }
@@ -2242,6 +2606,7 @@ function refreshLive() {
 
 function navigate(v) {
   if (!['overview', 'tasks', 'board', 'mrs', 'inbox', 'assistant', 'activity', 'settings'].includes(v)) v = 'overview';
+  if (ui.createModal) closeCreateIssueModal();
   view = v;
   $$('#nav .nav-item, .settings-link').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   renderView();
@@ -2274,6 +2639,13 @@ document.addEventListener('click', async (e) => {
   const tabEl = t.closest('[data-mrtab]');
   if (tabEl) {
     ui.mrTab = tabEl.dataset.mrtab;
+    renderMrList();
+    return;
+  }
+
+  const provBtn = t.closest('[data-mrprovider]');
+  if (provBtn) {
+    ui.mrProvider = provBtn.dataset.mrprovider;
     renderMrList();
     return;
   }
@@ -2315,7 +2687,17 @@ document.addEventListener('click', async (e) => {
 });
 
 document.addEventListener('submit', async (e) => {
-  const form = e.target instanceof Element ? e.target.closest('form[data-form]') : null;
+  if (!(e.target instanceof Element)) return;
+  if (e.target.id === 'create-issue-form') {
+    e.preventDefault();
+    try {
+      await submitCreateIssue(e.target);
+    } catch (err) {
+      toast(err.message || String(err), 'err');
+    }
+    return;
+  }
+  const form = e.target.closest('form[data-form]');
   if (!form) return;
   e.preventDefault();
   try {
@@ -2337,6 +2719,10 @@ document.addEventListener('change', async (e) => {
     updateTgChatsFooter();
     return;
   }
+  if (t.id === 'ci-project') {
+    refreshCreateMetaForProject(t.value);
+    return;
+  }
   if (t.id === 'drawer-transition' && t.value) {
     const key = t.dataset.key;
     t.disabled = true;
@@ -2352,6 +2738,10 @@ document.addEventListener('change', async (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ui.createModal) {
+    closeCreateIssueModal();
+    return;
+  }
   if (e.key === 'Escape' && ui.drawerKey) closeDrawer();
   if (e.key === 'Enter' && e.target instanceof Element && e.target.id === 'mem-input') {
     $('#view')?.querySelector('[data-act="mem-add"]')?.click();
@@ -2452,11 +2842,14 @@ async function init() {
   api.onAssistantDelta(({ requestId, delta }) => {
     if (!ui.streaming || ui.streaming.requestId !== requestId) return;
     ui.streaming.text += delta;
-    const bubble = $('#streaming-msg .msg-bubble');
-    if (bubble) {
-      bubble.innerHTML = md(ui.streaming.text);
-      scrollAssistant();
-    }
+    renderStreamingBubble();
+  });
+
+  api.onAssistantTool(({ requestId, phase, label }) => {
+    if (!ui.streaming || ui.streaming.requestId !== requestId) return;
+    if (phase === 'start') ui.streaming.tool = label ? `${label}…` : 'Working…';
+    else ui.streaming.tool = null;
+    renderStreamingBubble();
   });
 
   api.onAssistantDone(({ requestId, error }) => {

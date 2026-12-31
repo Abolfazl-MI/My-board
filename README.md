@@ -2,10 +2,10 @@
 
 A private, local-first desktop command center (Electron) for your work:
 
-- **Jira (self-hosted)** — your sprint issues on a board grouped by status, live status-change detection with activity + notifications, drag-and-drop transitions, issue drawer with description/comments, add comments.
+- **Jira (self-hosted)** — your sprint issues on a board grouped by status, live status-change detection with activity + notifications, drag-and-drop transitions, issue drawer with description/comments, add comments, and a **New issue** dialog with project/type/priority/due date/labels.
 - **GitLab (self-hosted)** — merge requests you authored, are assigned to, or are asked to review, with pipeline/approval/conflict status; merged MR detection.
 - **Telegram & Rubika** — signs in as *you* from the app UI (phone + login code, no config files), reads recent + incoming chats. For Telegram you can pick exactly which groups/channels/private chats are read (Settings → Telegram → chat picker); everything else is ignored.
-- **AI brain** — any OpenAI-compatible API. Extracts tasks, waiting-ons and follow-ups from chats (deduped, with priority/due dates), writes a daily brief, keeps a durable memory of your work, and powers a chat assistant with live context + keyword search over stored messages. Extraction is identity-aware: only items about *you* become tasks — DMs to you, messages that mention your names/usernames/IDs (auto from Telegram/Rubika/Jira/GitLab + custom aliases in Settings → AI), or commitments you made yourself; requests aimed at other people are ignored (prompt rules + code-level post-filter).
+- **AI brain** — any OpenAI-compatible API. Extracts tasks, waiting-ons and follow-ups from chats (deduped, with priority/due dates), writes a daily brief, keeps a durable memory of your work, and powers a chat assistant with live context + keyword search over stored messages — the assistant can also create Jira issues (tool calling, with duplicate check, smart summary/description drafting, and a plain-text fallback for models without tool support). Extraction is identity-aware: only items about *you* become tasks — DMs to you, messages that mention your names/usernames/IDs (auto from Telegram/Rubika/Jira/GitLab + custom aliases in Settings → AI), or commitments you made yourself; requests aimed at other people are ignored (prompt rules + code-level post-filter).
 - Everything is stored locally in `~/Library/Application Support/MyBoard` (secrets encrypted with the macOS keychain).
 
 ## Run
@@ -27,7 +27,7 @@ Under `npm start`, macOS refuses Electron's own notifications (the dev binary is
 First launch: open **Settings** in the sidebar and fill in:
 
 1. **AI model** — base URL (default `https://api.openai.com/v1`), API key, model name → *Test connection* → *Save*.
-2. **Jira** — URL, auth type (Personal access token / email+token), token, JQL (default: your issues in open sprints), default project key for creating issues.
+2. **Jira** — URL, auth type (Personal access token / email+token), token, JQL (default: your issues in open sprints), default project key and issue type for creating issues (the token needs Create Issues permission in that project).
 3. **GitLab** — URL + private token (needs `api` or `read_api` scope).
 4. **Telegram** — API ID + API Hash from https://my.telegram.org/apps, phone number, Save → *Send login code* → enter code (and two-step password if enabled).
 5. **Rubika** — phone number, Save → *Send Rubika code* → enter the code (and password if two-step is enabled).

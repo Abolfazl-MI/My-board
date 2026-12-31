@@ -74,24 +74,51 @@ class LLMService {
     return contentToString(res.choices?.[0]?.message?.content);
   }
 
-  async chatStream({ system, messages, onDelta, maxTokens = 1600, temperature = 0.4 }) {
+  // One streamed assistant turn. Returns { content, toolCalls } so callers can
+  // run a tool-calling loop. Without `tools` it behaves like chatStream().
+  async chatStreamTurn({ system, messages, tools, toolChoice, onDelta, maxTokens = 1600, temperature = 0.4 }) {
     if (!this.configured) throw new Error('AI is not configured — add an API key and model in Settings');
-    const stream = await this.client().chat.completions.create({
+    const params = {
       model: this.cfg.model,
       messages: this._messages(system, messages),
       max_tokens: maxTokens,
       temperature,
       stream: true,
-    });
-    let full = '';
+    };
+    if (Array.isArray(tools) && tools.length) {
+      params.tools = tools;
+      params.tool_choice = toolChoice || 'auto';
+    }
+    const stream = await this.client().chat.completions.create(params);
+    let content = '';
+    const slots = [];
     for await (const chunk of stream) {
-      const delta = contentToString(chunk.choices?.[0]?.delta?.content);
-      if (delta) {
-        full += delta;
-        if (onDelta) onDelta(delta);
+      const delta = chunk.choices?.[0]?.delta || {};
+      const text = contentToString(delta.content);
+      if (text) {
+        content += text;
+        if (onDelta) onDelta(text);
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = Number.isInteger(tc.index) ? tc.index : 0;
+          if (!slots[idx]) slots[idx] = { id: '', type: 'function', function: { name: '', arguments: '' } };
+          if (tc.id) slots[idx].id = tc.id;
+          if (tc.type) slots[idx].type = tc.type;
+          if (tc.function?.name) slots[idx].function.name += tc.function.name;
+          if (tc.function?.arguments !== undefined && tc.function?.arguments !== null) {
+            const arg = tc.function.arguments;
+            slots[idx].function.arguments += typeof arg === 'string' ? arg : JSON.stringify(arg);
+          }
+        }
       }
     }
-    return full;
+    return { content, toolCalls: slots.filter(Boolean) };
+  }
+
+  async chatStream({ system, messages, onDelta, maxTokens = 1600, temperature = 0.4 }) {
+    const turn = await this.chatStreamTurn({ system, messages, onDelta, maxTokens, temperature });
+    return turn.content;
   }
 
   async chatJson({ system, messages, maxTokens = 2000, temperature = 0.2 }) {

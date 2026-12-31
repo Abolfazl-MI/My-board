@@ -343,21 +343,129 @@ class JiraService {
     return { ok: true };
   }
 
-  async createIssue({ summary, description, issueType, projectKey }) {
-    const project = projectKey || this.cfg.projectKey;
+  async createIssue({ summary, description, issueType, projectKey, priority, dueDate, labels }) {
+    const project = String(projectKey || this.cfg.projectKey || '').trim();
     if (!project) throw new Error('Set a default Jira project key in Settings first');
+    const sum = String(summary || '').trim();
+    if (!sum) throw new Error('Summary is required');
+    const fields = {
+      project: { key: project },
+      summary: sum.slice(0, 250),
+      description: String(description || ''),
+      issuetype: { name: String(issueType || this.cfg.issueType || 'Task').trim() || 'Task' },
+    };
+    if (priority) fields.priority = { name: String(priority).trim() };
+    if (dueDate && /^\d{4}-\d{2}-\d{2}$/.test(String(dueDate))) fields.duedate = String(dueDate);
+    if (labels) {
+      const list = (Array.isArray(labels) ? labels : String(labels).split(','))
+        .map((l) => String(l).trim().replace(/\s+/g, '-'))
+        .filter(Boolean)
+        .slice(0, 20);
+      if (list.length) fields.labels = [...new Set(list)];
+    }
     const data = await this.request('/rest/api/2/issue', {
       method: 'POST',
-      body: {
-        fields: {
-          project: { key: project },
-          summary: String(summary || '').slice(0, 250),
-          description: description || '',
-          issuetype: { name: issueType || this.cfg.issueType || 'Task' },
-        },
-      },
+      body: { fields },
     });
     return { key: data.key, url: `${this.base}/browse/${data.key}` };
+  }
+
+  _cacheGet(key, ttlMs = 24 * 3600 * 1000) {
+    const entry = this.store.data.meta[key];
+    if (entry && entry.ts && Date.now() - entry.ts < ttlMs) return entry.value;
+    return null;
+  }
+
+  _cacheSet(key, value) {
+    this.store.data.meta[key] = { ts: Date.now(), value };
+    this.store.save();
+    return value;
+  }
+
+  async listProjects({ query = '', limit = 200 } = {}) {
+    const cacheKey = `jiraProjects:${this.base}`;
+    let projects = this._cacheGet(cacheKey);
+    if (!projects) {
+      const raw = await this.request('/rest/api/2/project');
+      projects = (Array.isArray(raw) ? raw : [])
+        .map((p) => ({ key: String(p.key || ''), name: String(p.name || p.key || '') }))
+        .filter((p) => p.key)
+        .sort((a, b) => a.key.localeCompare(b.key));
+      this._cacheSet(cacheKey, projects);
+    }
+    const q = String(query || '').trim().toLowerCase();
+    const out = q
+      ? projects.filter((p) => p.key.toLowerCase().includes(q) || p.name.toLowerCase().includes(q))
+      : projects;
+    return limit && out.length > limit ? out.slice(0, limit) : out;
+  }
+
+  async getCreateMeta(projectKey) {
+    const key = String(projectKey || '').trim();
+    const prioKey = `jiraPriorities:${this.base}`;
+    let priorities = this._cacheGet(prioKey);
+    if (!priorities) {
+      try {
+        const raw = await this.request('/rest/api/2/priority');
+        priorities = [...new Set((Array.isArray(raw) ? raw : []).map((p) => String(p.name || '')).filter(Boolean))];
+      } catch {
+        priorities = [];
+      }
+      if (priorities.length) this._cacheSet(prioKey, priorities);
+    }
+    let issueTypes = [];
+    if (key) {
+      const metaKey = `jiraIssueTypes:${this.base}:${key}`;
+      issueTypes = this._cacheGet(metaKey);
+      if (!issueTypes) {
+        try {
+          const data = await this.request('/rest/api/2/issue/createmeta', {
+            query: { projectKeys: key, expand: 'projects.issuetypes' },
+          });
+          const proj = (data.projects || []).find((p) => p.key === key) || (data.projects || [])[0];
+          issueTypes = (proj?.issuetypes || []).map((t) => String(t.name || '')).filter(Boolean);
+        } catch {
+          try {
+            const data = await this.request(`/rest/api/2/issue/createmeta/${encodeURIComponent(key)}/issuetypes`, {
+              query: { maxResults: 50 },
+            });
+            const list = Array.isArray(data) ? data : data.values || data.issueTypes || [];
+            issueTypes = list.map((t) => String(t.name || '')).filter(Boolean);
+          } catch {
+            issueTypes = [];
+          }
+        }
+        issueTypes = [...new Set(issueTypes)];
+        if (issueTypes.length) this._cacheSet(metaKey, issueTypes);
+      }
+    }
+    return { issueTypes, priorities: priorities || [] };
+  }
+
+  async searchIssues(jql, { maxResults = 20 } = {}) {
+    const query = String(jql || '').trim() || 'assignee = currentUser() ORDER BY updated DESC';
+    const data = await this.request('/rest/api/2/search', {
+      method: 'POST',
+      body: {
+        jql: query,
+        fields: ['summary', 'status', 'issuetype', 'priority', 'duedate', 'updated', 'assignee'],
+        maxResults: Math.max(1, Math.min(50, Number(maxResults) || 20)),
+      },
+    });
+    return (data.issues || []).map((raw) => {
+      const f = raw.fields || {};
+      return {
+        key: raw.key,
+        summary: f.summary || '',
+        status: f.status?.name || '',
+        type: f.issuetype?.name || '',
+        priority: f.priority?.name || '',
+        due: f.duedate || null,
+        updated: f.updated || null,
+        assignee: f.assignee ? f.assignee.displayName || f.assignee.name : null,
+        url: `${this.base}/browse/${raw.key}`,
+      };
+    });
   }
 }
 

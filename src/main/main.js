@@ -11,6 +11,7 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 const { Store } = require('./store');
 const { JiraService } = require('./services/jira');
 const { GitlabService } = require('./services/gitlab');
+const { GithubService } = require('./services/github');
 const { LLMService } = require('./services/llm');
 const { Brain } = require('./services/brain');
 const { TelegramService } = require('./services/telegram');
@@ -20,6 +21,8 @@ let mainWindow = null;
 let store = null;
 let jira = null;
 let gitlab = null;
+let github = null;
+let forges = [];
 let llm = null;
 let brain = null;
 let telegram = null;
@@ -40,6 +43,7 @@ function sanitizeSettings() {
   return {
     jira: { ...s.jira, tokenSet: store.hasSecret('jira.token') },
     gitlab: { ...s.gitlab, tokenSet: store.hasSecret('gitlab.token') },
+    github: { ...s.github, tokenSet: store.hasSecret('github.token') },
     llm: { ...s.llm, apiKeySet: store.hasSecret('llm.apiKey') },
     telegram: { ...s.telegram, sessionSet: store.hasSecret('telegram.session') },
     rubika: { ...s.rubika, sessionSet: store.hasSecret('rubika.session') },
@@ -56,6 +60,7 @@ function buildSnapshot() {
     services: {
       jira: { configured: jira.configured, busy: jira.busy, ...(d.cache.jira || {}) },
       gitlab: { configured: gitlab.configured, busy: gitlab.busy, ...(d.cache.gitlab || {}) },
+      github: { configured: github.configured, busy: github.busy, ...(d.cache.github || {}) },
       telegram: telegram.snapshot(),
       rubika: rubika.snapshot(),
       llm: { configured: llm.configured, model: store.settings.llm.model, baseUrl: store.settings.llm.baseUrl },
@@ -240,17 +245,32 @@ async function syncNow(which) {
       broadcastNow();
       return { ok: true, ...(res?.skipped ? { skipped: true } : { count: res.issues?.length, changes: res.changes?.length || 0 }) };
     }
-    if (which === 'gitlab') {
-      if (!gitlab.configured) return { ok: false, error: 'GitLab is not configured' };
-      const res = await gitlab.sync();
+    const forge = forges.find((f) => f.id === which);
+    if (forge) {
+      if (!forge.configured) return { ok: false, error: `${forge.label} is not configured` };
+      const res = await forge.sync();
       broadcastNow();
-      return { ok: true, ...(res?.skipped ? { skipped: true } : { count: res.mrs?.length }) };
+      return { ok: true, ...(res?.skipped ? { skipped: true } : { count: res.items?.length }) };
     }
   } catch (err) {
     broadcastNow();
     return { ok: false, error: err.message };
   }
   return { ok: false, error: 'Unknown target' };
+}
+
+async function createJiraIssue(payload, activity = {}) {
+  const issue = await jira.createIssue(payload || {});
+  store.pushActivity({
+    source: 'jira',
+    type: 'jira_created',
+    title: activity.title || `Created ${issue.key}`,
+    body: activity.body !== undefined ? activity.body : payload?.summary || '',
+    link: issue.url,
+  });
+  broadcast();
+  setTimeout(() => syncNow('jira'), 1200);
+  return issue;
 }
 
 function tick() {
@@ -261,16 +281,19 @@ function tick() {
     const last = store.data.cache.jira?.syncedAt || 0;
     if (now - last >= pollMs) syncNow('jira');
   }
-  if (gitlab.configured && !gitlab.busy) {
-    const last = store.data.cache.gitlab?.syncedAt || 0;
-    if (now - last >= pollMs) syncNow('gitlab');
+  for (const forge of forges) {
+    if (forge.configured && !forge.busy) {
+      const last = store.data.cache[forge.id]?.syncedAt || 0;
+      if (now - last >= pollMs) syncNow(forge.id);
+    }
   }
+  const anyWorkSynced = Boolean(store.data.cache.jira?.syncedAt || forges.some((f) => store.data.cache[f.id]?.syncedAt));
   if (
     store.settings.general.autoBrief &&
     llm.configured &&
     !brain.briefingBusy &&
     !brain.processingChats &&
-    (store.data.cache.jira?.syncedAt || store.data.cache.gitlab?.syncedAt) &&
+    anyWorkSynced &&
     (!store.data.brief || now - store.data.brief.ts >= AUTO_BRIEF_INTERVAL_MS)
   ) {
     brain
@@ -282,7 +305,7 @@ function tick() {
 
 // ---------- settings apply ----------
 
-const SECRET_KEYS_ALLOWED = ['jira.token', 'gitlab.token', 'llm.apiKey'];
+const SECRET_KEYS_ALLOWED = ['jira.token', 'gitlab.token', 'github.token', 'llm.apiKey'];
 
 function applySettingsChange(prev) {
   const s = store.settings;
@@ -300,14 +323,16 @@ function applySettingsChange(prev) {
     else rubika.stop();
   }
   if (jira.configured && !jira.busy) syncNow('jira');
-  if (gitlab.configured && !gitlab.busy) syncNow('gitlab');
+  for (const forge of forges) {
+    if (forge.configured && !forge.busy) syncNow(forge.id);
+  }
 }
 
 function saveSettings(payload) {
   const prev = JSON.parse(JSON.stringify(store.settings));
   const patch = payload?.patch || {};
   // Only keep known sections so the renderer cannot inject arbitrary structure.
-  const allowed = ['jira', 'gitlab', 'telegram', 'rubika', 'llm', 'general'];
+  const allowed = ['jira', 'gitlab', 'github', 'telegram', 'rubika', 'llm', 'general'];
   const clean = {};
   for (const key of allowed) {
     if (patch[key] && typeof patch[key] === 'object') clean[key] = patch[key];
@@ -371,8 +396,9 @@ function registerIpc() {
         const me = await jira.test();
         return { ok: true, message: `Connected as ${me.name}` };
       }
-      if (target === 'gitlab') {
-        const me = await gitlab.test();
+      const forge = forges.find((f) => f.id === target);
+      if (forge) {
+        const me = await forge.test();
         return { ok: true, message: `Connected as ${me.name} (@${me.username})` };
       }
       if (target === 'llm') {
@@ -387,6 +413,7 @@ function registerIpc() {
 
   ipcMain.handle('jira:sync', () => syncNow('jira'));
   ipcMain.handle('gitlab:sync', () => syncNow('gitlab'));
+  ipcMain.handle('github:sync', () => syncNow('github'));
 
   ipcMain.handle('jira:transitions', async (_e, key) => {
     try {
@@ -427,14 +454,38 @@ function registerIpc() {
 
   ipcMain.handle('jira:create', async (_e, payload) => {
     try {
-      const issue = await jira.createIssue(payload || {});
-      store.pushActivity({ source: 'jira', type: 'jira_created', title: `Created ${issue.key}`, body: payload?.summary || '', link: issue.url });
-      broadcast();
-      setTimeout(() => syncNow('jira'), 1200);
+      const issue = await createJiraIssue(payload);
       return { ok: true, ...issue };
     } catch (err) {
       return { ok: false, error: err.message };
     }
+  });
+
+  ipcMain.handle('jira:createMeta', async (_e, { projectKey } = {}) => {
+    const defaults = {
+      projectKey: store.settings.jira.projectKey || '',
+      issueType: store.settings.jira.issueType || 'Task',
+    };
+    if (!jira.configured) {
+      return { ok: false, error: 'Jira is not configured — add URL and token in Settings', ...defaults, projects: [], issueTypes: [], priorities: [] };
+    }
+    const project = String(projectKey || defaults.projectKey || '').trim();
+    const [projectsRes, metaRes] = await Promise.allSettled([
+      jira.listProjects(),
+      project ? jira.getCreateMeta(project) : Promise.resolve({ issueTypes: [], priorities: [] }),
+    ]);
+    const projects = projectsRes.status === 'fulfilled' ? projectsRes.value : [];
+    const meta = metaRes.status === 'fulfilled' ? metaRes.value : { issueTypes: [], priorities: [] };
+    let issueTypes = meta.issueTypes || [];
+    if (!issueTypes.length && project) issueTypes = [defaults.issueType];
+    if (!issueTypes.length) issueTypes = [defaults.issueType];
+    return {
+      ok: true,
+      projects,
+      issueTypes,
+      priorities: meta.priorities || [],
+      defaults: { projectKey: project || projects[0]?.key || '', issueType: defaults.issueType },
+    };
   });
 
   ipcMain.handle('telegram:login', async (_e, phone) => {
@@ -581,7 +632,9 @@ function registerIpc() {
     }
     asking = true;
     try {
-      await brain.ask(text, (delta) => send('assistant:delta', { requestId, delta }));
+      await brain.ask(text, (delta) => send('assistant:delta', { requestId, delta }), {
+        onTool: (ev) => send('assistant:tool', { requestId, ...ev }),
+      });
       send('assistant:done', { requestId, text: '' });
       broadcastNow();
       return { ok: true };
@@ -821,15 +874,20 @@ if (!app.requestSingleInstanceLock()) {
     store = new Store();
     jira = new JiraService(store);
     gitlab = new GitlabService(store);
+    github = new GithubService(store);
+    forges = [gitlab, github];
     llm = new LLMService(store);
     brain = new Brain(store, llm);
+    brain.setJira(jira, (payload) => createJiraIssue(payload));
     telegram = new TelegramService(store, { onMessages, onChange: broadcast });
     rubika = new RubikaService(store, { onMessages, onChange: broadcast });
 
     jira.onChange = broadcast;
     jira.notify = notify;
-    gitlab.onChange = broadcast;
-    gitlab.notify = notify;
+    for (const forge of forges) {
+      forge.onChange = broadcast;
+      forge.notify = notify;
+    }
     brain.onChange = broadcast;
 
     registerIpc();
@@ -838,7 +896,9 @@ if (!app.requestSingleInstanceLock()) {
 
     // Initial bootstrap (non-blocking).
     if (jira.configured) syncNow('jira');
-    if (gitlab.configured) syncNow('gitlab');
+    for (const forge of forges) {
+      if (forge.configured) syncNow(forge.id);
+    }
     telegram.init().catch((err) => console.warn('[telegram] init:', err.message));
     rubika.init().catch((err) => console.warn('[rubika] init:', err.message));
     tickTimer = setInterval(tick, 20000);
